@@ -25,6 +25,7 @@ python3 scripts/make-placeholder-icon.py   # regenerate the placeholder icon / T
 Debug builds accept launch arguments for testing without a remote: `-debugSection movies|music|podcasts|settings`,
 `-debugSettingsPage mediaLibraries|folderPicker|music|podcasts|speaker|audioFolderPicker`,
 `-debugFocusWalk 8`, `-debugBriefing YES`, `-debugShowLogin YES` (the sign-in screen while signed in),
+`-debugAppearance light|dark` (the tvOS simulator has no appearance switch),
 `-debugRemote YES` (a scripted remote; see `App/DebugFocusWalker.swift`).
 
 Typing into the tvOS simulator is awkward; to sign the simulator's app in, run

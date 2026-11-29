@@ -88,19 +88,11 @@ struct AudioRouteView: View {
     }
 }
 
-// The label colour for a standard tvOS button: light until focused, black once the button fills
-// with the bright tint (a white or tinted label vanishes into it). Goes inside the label.
-struct AudioFocusLabel: ViewModifier {
-    @Environment(\.isFocused) private var isFocused
-    var unfocused: Color = .primary
-
-    func body(content: Content) -> some View {
-        content.foregroundStyle(isFocused ? Color.black : unfocused)
-    }
-}
-
+// The label colour for a standard tvOS button or Menu: light until focused, black once it fills
+// with the bright tint. Goes inside the label. Same as focusContrastForeground, which also tells a
+// Menu around it when to turn gold.
 extension View {
-    func audioFocusLabel(_ unfocused: Color = .primary) -> some View { modifier(AudioFocusLabel(unfocused: unfocused)) }
+    func audioFocusLabel(_ unfocused: Color = .primary) -> some View { focusContrastForeground(unfocused: unfocused) }
 }
 
 // A list row as one big button: a faint plate at rest, white with dark text under the remote -

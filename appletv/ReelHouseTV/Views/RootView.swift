@@ -67,6 +67,7 @@ struct RootView: View {
         .background { ReelHouseBackdrop() }
         .tint(ReelHouseTheme.gold)
         .buttonStyle(FocusContrastButtonStyle())
+        .menuStyle(FocusTintedMenuStyle())
         .task(id: model.serverURL) {
             // Connection setup may replace a certificate-rejected HTTPS URL with HTTP. Keep it
             // alive when that state change invalidates this view task; connect owns its own
@@ -113,7 +114,7 @@ private extension View {
     @ViewBuilder func formRowButtons(_ enabled: Bool) -> some View {
         // Plain labels too: a Form draws every button and toggle title in the tint, which made
         // half the Settings rows gold - the same gold that means "focused" everywhere else.
-        if enabled { buttonStyle(FormRowButtonStyle()).tint(.primary) } else { self }
+        if enabled { buttonStyle(FormRowButtonStyle()).menuStyle(.automatic).tint(.primary) } else { self }
     }
 }
 

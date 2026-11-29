@@ -71,7 +71,10 @@ struct FocusContrastForeground: ViewModifier {
     var unfocused: Color
 
     func body(content: Content) -> some View {
-        content.foregroundStyle(isFocused ? Color.black : unfocused)
+        content
+            .foregroundStyle(isFocused ? Color.black : unfocused)
+            // Tells the button or Menu around it when it has focus (see FocusTintedButton).
+            .background(FocusReporter())
     }
 }
 
@@ -112,11 +115,33 @@ private struct FocusTintedButton: View {
         Button(role: destructive ? nil : configuration.role, action: configuration.trigger) {
             configuration.label
                 .focusContrastForeground(unfocused: destructive ? ReelHouseTheme.red : .primary)
-                .background(FocusReporter())
         }
         .buttonStyle(.automatic)
         .tint(focused ? (destructive ? ReelHouseTheme.red : ReelHouseTheme.gold) : ReelHouseTheme.glass)
         .onPreferenceChange(LabelFocusedKey.self) { focused = $0 }
+    }
+}
+
+// The app-wide Menu style (set in RootView): the same glass-at-rest, gold-under-focus pill as
+// FocusContrastButtonStyle. Menus aren't buttons, so they kept the app's gold tint and sat at rest
+// as muddy brown pills - the library's Sort and Genre, the music and podcast sort/filter menus -
+// their titles hard to make out until the remote landed on them. The label's
+// focusContrastForeground (or audioFocusLabel) reports focus, as it does for a button.
+// Forms put .automatic back, as they do for buttons.
+struct FocusTintedMenuStyle: MenuStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        FocusTintedMenu(configuration: configuration)
+    }
+}
+
+private struct FocusTintedMenu: View {
+    let configuration: MenuStyleConfiguration
+    @State private var focused = false
+
+    var body: some View {
+        Menu(configuration)
+            .tint(focused ? ReelHouseTheme.gold : ReelHouseTheme.glass)
+            .onPreferenceChange(LabelFocusedKey.self) { focused = $0 }
     }
 }
 
