@@ -176,7 +176,11 @@ public static class MediaPlaybackPlanner
 
 // One ffmpeg writing HLS segments for one viewer of one file. Sessions are keyed by what they
 // produce (item, plan, start point), so a second device asking for the same thing shares the
-// segments already on disk, and they are killed three minutes after the last request.
+// segments already on disk. A session still running ffmpeg is killed three minutes after the last
+// request; a finished one is only files on disk and is kept half an hour, because a player with a
+// low-bitrate film buffered can go several minutes between segment requests (AVPlayer filled
+// five minutes of a 1.4 Mbps 720p film at a time, 2026-11-28) and a viewer may pause. Progress
+// reports count as requests (TouchItem).
 public sealed class MediaHlsSession
 {
     public required string Id { get; init; }
@@ -200,7 +204,8 @@ public sealed class MediaHlsSession
 
 public sealed class MediaHlsManager : IDisposable
 {
-    private static readonly TimeSpan IdleTimeout = TimeSpan.FromMinutes(3);
+    private static readonly TimeSpan RunningIdleTimeout = TimeSpan.FromMinutes(3);
+    private static readonly TimeSpan FinishedIdleTimeout = TimeSpan.FromMinutes(30);
     private const int MaxSessions = 6;
 
     private readonly ConcurrentDictionary<string, MediaHlsSession> _sessions = new();
@@ -223,6 +228,46 @@ public sealed class MediaHlsManager : IDisposable
     public MediaHlsSession? Get(string id) => _sessions.TryGetValue(id, out var session) ? session : null;
 
     public void Touch(MediaHlsSession session) => session.LastAccessed = DateTimeOffset.UtcNow;
+
+    // Someone is still watching this item (a progress report): keep its sessions, even while the
+    // player is living off its buffer and asks for nothing.
+    public void TouchItem(Guid itemId)
+    {
+        foreach (var session in _sessions.Values)
+            if (session.ItemId == itemId) Touch(session);
+    }
+
+    // Waits until the playlist reaches `seconds` into the session, or has ended. False when the
+    // budget runs out first or ffmpeg failed.
+    public static async Task<bool> WaitForCoverageAsync(MediaHlsSession session, double seconds, TimeSpan budget, CancellationToken cancellationToken)
+    {
+        var deadline = DateTimeOffset.UtcNow + budget;
+        while (true)
+        {
+            string text;
+            try { text = File.Exists(session.PlaylistPath) ? await File.ReadAllTextAsync(session.PlaylistPath, cancellationToken) : ""; }
+            catch (IOException) { text = ""; }
+            var (covered, ended) = PlaylistCoverage(text);
+            if (ended || covered >= seconds) return true;
+            if (session.Finished) return false;
+            if (DateTimeOffset.UtcNow >= deadline) return false;
+            await Task.Delay(250, cancellationToken);
+        }
+    }
+
+    // How many seconds a media playlist lists so far, and whether it is complete.
+    public static (double Seconds, bool Ended) PlaylistCoverage(string playlist)
+    {
+        double total = 0;
+        foreach (var raw in playlist.Split('\n'))
+        {
+            var line = raw.Trim();
+            if (!line.StartsWith("#EXTINF:", StringComparison.Ordinal)) continue;
+            var value = line["#EXTINF:".Length..].Split(',')[0];
+            if (double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var duration)) total += duration;
+        }
+        return (total, playlist.Contains("#EXT-X-ENDLIST", StringComparison.Ordinal));
+    }
 
     // Sessions a player has fetched from within `within` - someone actually watching, as opposed
     // to a transcode left over from a closed tab. Auto-update waits for these to finish.
@@ -384,9 +429,9 @@ public sealed class MediaHlsManager : IDisposable
 
     private void Sweep()
     {
-        var cutoff = DateTimeOffset.UtcNow - IdleTimeout;
+        var now = DateTimeOffset.UtcNow;
         foreach (var session in _sessions.Values)
-            if (session.LastAccessed < cutoff) Kill(session);
+            if (session.LastAccessed < now - (session.Finished ? FinishedIdleTimeout : RunningIdleTimeout)) Kill(session);
     }
 
     private void Kill(MediaHlsSession session)

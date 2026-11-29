@@ -202,6 +202,17 @@ public sealed class MediaPlaybackTests
     }
 
     [Fact]
+    public void PlaylistCoverage_AddsUpTheSegments_AndSeesTheEnd()
+    {
+        var growing = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.417000,\nseg_00000.m4s\n#EXTINF:9.5,\nseg_00001.m4s\n";
+        var (seconds, ended) = MediaHlsManager.PlaylistCoverage(growing);
+        Assert.Equal(19.917, seconds, 3);
+        Assert.False(ended);
+        Assert.True(MediaHlsManager.PlaylistCoverage(growing + "#EXT-X-ENDLIST\n").Ended);
+        Assert.Equal((0, false), MediaHlsManager.PlaylistCoverage(""));
+    }
+
+    [Fact]
     public void Subtitles_ShiftToTheSessionStart_AndDropWhatIsAlreadyOver()
     {
         var vtt = "WEBVTT\n\n1\n00:00:05.000 --> 00:00:08.000\nGone\n\n2\n00:01:40.000 --> 00:01:45.500 line:90%\nKept\n";

@@ -8,9 +8,15 @@ import Foundation
 // present `player` and react to `errorMessage` / `isFinished`.
 //
 // The one rule that matters (core/docs/MOVIES.md, Playback): an HLS session's clock starts at
-// `startSeconds`. The player's time 0 is the film at startSeconds, so every position reported to
-// the server is startSeconds + currentTime. Direct play is the whole file instead, and the player is
-// seeked to startSeconds once the item is ready.
+// `streamStartSeconds` (`clockOffset`). The player's time 0 is the film at that point, so every
+// position reported to the server is clockOffset + currentTime. The app asks for `clock=film`, so a
+// remux covers the whole film (offset 0, and the transport bar shows the film's own time) and the
+// player is seeked to startSeconds; a transcode still starts at startSeconds. Direct play is the
+// whole file, seeked to startSeconds once the item is ready.
+//
+// If the server drops the session under the player (idle too long, or restarted), the segment
+// requests start answering 404; the controller asks for playback again where the viewer is, in
+// the same player, keeping the subtitle they picked.
 //
 // Twin of appletv/ReelHouseTV/Movies/MoviePlaybackController.swift - keep the two identical.
 @MainActor
@@ -27,6 +33,8 @@ final class MoviePlaybackController: ObservableObject {
     private(set) var itemId: String
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
+    private var failObserver: NSObjectProtocol?
+    private var errorLogObserver: NSObjectProtocol?
     private var itemTask: Task<Void, Never>?
     private var statusObservation: NSKeyValueObservation?
     private var pauseObservation: NSKeyValueObservation?
@@ -38,6 +46,13 @@ final class MoviePlaybackController: ObservableObject {
     private var hasStarted = false
     private var lastReported: Double?
     private var stopped = false
+    private var currentOverview: String?
+    // Cleared by a recovery that found the viewer paused, so the reopened stream waits for them.
+    private var playWhenReady = true
+    private var recovering = false
+    private var lastRecovery: Date?
+    // The subtitle a recovery carries over to the reopened stream, by its menu name.
+    private var pendingSubtitle: String?
 
     init(client: ReelHouseClient, request: MoviePlayRequest) {
         self.client = client
@@ -70,6 +85,7 @@ final class MoviePlaybackController: ObservableObject {
         errorMessage = nil
         hasStarted = false
         lastReported = nil
+        currentOverview = overview
         do {
             let playback = try await client.mediaPlayback(id: itemId, start: start)
             guard !stopped else { return }
@@ -102,7 +118,7 @@ final class MoviePlaybackController: ObservableObject {
 
     private func attach(_ item: AVPlayerItem, playback: MediaPlayback) {
         itemTask?.cancel()
-        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        removeItemObservers()
 
         let player: AVPlayer
         if let existing = self.player {
@@ -124,6 +140,19 @@ final class MoviePlaybackController: ObservableObject {
             forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.itemEnded() }
+        }
+        failObserver = NotificationCenter.default.addObserver(
+            forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: item, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.recoverLostSession() }
+        }
+        // A 404 for a segment means the session is gone: everything after what is buffered is.
+        errorLogObserver = NotificationCenter.default.addObserver(
+            forName: AVPlayerItem.newErrorLogEntryNotification, object: item, queue: .main
+        ) { [weak self] note in
+            guard let item = note.object as? AVPlayerItem, let event = item.errorLog()?.events.last,
+                  Self.isLostSession(event) else { return }
+            MainActor.assumeIsolated { self?.recoverLostSession() }
         }
         // Plain KVO, not `publisher(for:).values`: that async sequence holds one value at a time
         // and the KVO publisher drops changes made while nobody is asking, so a status that went
@@ -147,6 +176,10 @@ final class MoviePlaybackController: ObservableObject {
             itemTask?.cancel()
             itemTask = Task { [weak self] in await self?.itemReady(item, playback: playback) }
         case .failed:
+            if hasStarted, playback.isHLS, !recovering, canRecover {
+                recoverLostSession()
+                return
+            }
             isLoading = false
             errorMessage = error ?? "This video couldn't be played."
         default:
@@ -157,18 +190,79 @@ final class MoviePlaybackController: ObservableObject {
     private func itemReady(_ item: AVPlayerItem, playback: MediaPlayback) async {
         guard let player, player.currentItem === item else { return }
         if playback.isHLS {
-            // An EVENT playlist that is still growing reads as live to AVPlayer, which would
-            // start near its end; the film starts at the top of the playlist.
-            if player.currentTime().seconds > 1 {
+            // A whole-film session starts the viewer at startSeconds; one that begins there starts
+            // at its top - and an EVENT playlist that is still growing reads as live to AVPlayer,
+            // which would otherwise start near its end.
+            let target = (playback.startSeconds ?? 0) - playback.clockOffset
+            if target > 1 {
+                await player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+            } else if player.currentTime().seconds > 1 {
                 await player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
             }
         } else if let start = playback.startSeconds, start > 1 {
             await player.seek(to: CMTime(seconds: start, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         }
+        await restoreSubtitle(on: item)
         guard !stopped, player.currentItem === item else { return }
         isLoading = false
         hasStarted = true
-        player.play()
+        if playWhenReady { player.play() }
+        playWhenReady = true
+    }
+
+    private var canRecover: Bool {
+        guard let lastRecovery else { return true }
+        return Date().timeIntervalSince(lastRecovery) > 30
+    }
+
+    // The server ended the HLS session under the player: ask for playback again where the
+    // viewer is. At most once in 30 seconds, so a stream that keeps failing ends on the error
+    // screen rather than in a loop.
+    private func recoverLostSession() {
+        guard hasStarted, !stopped, !recovering, canRecover, playback?.isHLS == true,
+              let position = currentPosition else { return }
+        recovering = true
+        lastRecovery = Date()
+        playWhenReady = player?.timeControlStatus != .paused
+        let id = itemId
+        let overview = currentOverview
+        Task { [weak self] in
+            guard let self else { return }
+            pendingSubtitle = await selectedSubtitleName()
+            await load(itemId: id, start: position, overview: overview)
+            recovering = false
+        }
+    }
+
+    // AVPlayer logs a missing segment as HTTP 404 in the status code or, often, as CoreMedia's
+    // -12938 with "HTTP 404" in the comment.
+    nonisolated private static func isLostSession(_ event: AVPlayerItemErrorLogEvent) -> Bool {
+        guard event.uri?.contains("/api/media/hls/") ?? false else { return false }
+        return event.errorStatusCode == 404 || event.errorStatusCode == 410 || event.errorStatusCode == -12938
+            || (event.errorComment?.contains("404") ?? false)
+    }
+
+    private func selectedSubtitleName() async -> String? {
+        guard let item = player?.currentItem,
+              let group = try? await item.asset.loadMediaSelectionGroup(for: .legible) else { return nil }
+        return item.currentMediaSelection.selectedMediaOption(in: group)?.displayName
+    }
+
+    private func restoreSubtitle(on item: AVPlayerItem) async {
+        guard let name = pendingSubtitle else { return }
+        pendingSubtitle = nil
+        guard let group = try? await item.asset.loadMediaSelectionGroup(for: .legible),
+              let option = group.options.first(where: { $0.displayName == name }) else { return }
+        item.select(option, in: group)
+    }
+
+    private func removeItemObservers() {
+        for observer in [endObserver, failObserver, errorLogObserver].compactMap({ $0 }) {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        endObserver = nil
+        failObserver = nil
+        errorLogObserver = nil
     }
 
     // Once per player: the 10-second progress tick and a report whenever playback pauses.
@@ -228,8 +322,7 @@ final class MoviePlaybackController: ObservableObject {
         statusObservation = nil
         pauseObservation?.invalidate()
         pauseObservation = nil
-        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
-        endObserver = nil
+        removeItemObservers()
         if let timeObserver, let player { player.removeTimeObserver(timeObserver) }
         timeObserver = nil
         player?.pause()

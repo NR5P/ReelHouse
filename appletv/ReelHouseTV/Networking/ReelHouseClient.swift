@@ -212,6 +212,9 @@ final class ReelHouseClient {
         var items: [URLQueryItem] = [
             .init(name: "video", value: "h264,hevc"),
             .init(name: "audio", value: "aac,ac3,eac3,mp3"),
+            // The player seeks to the start point itself, so a remux covers the whole film and
+            // the transport bar shows the film's own time (MOVIES.md, Playback).
+            .init(name: "clock", value: "film"),
         ]
         if let start { items.append(.init(name: "start", value: String(Int(start.rounded(.down))))) }
         guard let url = url(path: "/api/media/items/\(id)/playback", query: items) else {

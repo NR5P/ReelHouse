@@ -659,7 +659,7 @@ public static class MediaEndpoints
     private static void MapPlayback(RouteGroupBuilder enabled)
     {
         enabled.MapGet("/items/{id:guid}/playback", async (
-            Guid id, double? start, string? video, string? audio, int? audioTrack, string? segments, HttpContext context,
+            Guid id, double? start, string? video, string? audio, int? audioTrack, string? segments, string? clock, HttpContext context,
             IMediaStore store, MediaScanner scanner, MediaHlsManager hls, ILoggerFactory loggers, CancellationToken ct) =>
         {
             var view = await MediaView.LoadAsync(store, UserKey(context), ct);
@@ -690,8 +690,6 @@ public static class MediaEndpoints
                 plan = plan with { TransportStream = true };
 
             var (next, nextTitle) = view.NextAfter(item);
-            var subtitleOffset = plan.Direct ? 0 : startSeconds;
-            var subtitles = item.SubtitleTracks.Select(track => SubtitleDto(item, track, subtitleOffset)).ToList();
             var summary = view.Summary(item);
             var play = new MediaPlay(UserKey(context), item.Id, DateTimeOffset.UtcNow);
 
@@ -713,7 +711,7 @@ public static class MediaEndpoints
                     video = "copy",
                     audio = "copy",
                     reason = plan.Reason,
-                    subtitles,
+                    subtitles = item.SubtitleTracks.Select(track => SubtitleDto(item, track, 0)).ToList(),
                     nextEpisodeId = next?.Id,
                     nextEpisodeTitle = nextTitle,
                     backdropUrl = summary.BackdropUrl,
@@ -728,7 +726,7 @@ public static class MediaEndpoints
             MediaHlsSession session;
             try
             {
-                session = await hls.StartAsync(item, plan, startSeconds, item.SubtitleTracks, ct, scanner.Files.FfmpegInput(item.Path));
+                session = await StartFilmClockSessionAsync() ?? await hls.StartAsync(item, plan, startSeconds, item.SubtitleTracks, ct, scanner.Files.FfmpegInput(item.Path));
             }
             catch (MediaPlaybackException ex)
             {
@@ -741,6 +739,7 @@ public static class MediaEndpoints
                 return Results.Json(new { error = ex.Message, detail = string.Join("\n", tail) }, statusCode: StatusCodes.Status502BadGateway);
             }
             await store.RecordPlayAsync(play, MediaPlay.SameSitting, ct);
+            var subtitles = item.SubtitleTracks.Select(track => SubtitleDto(item, track, session.StartSeconds)).ToList();
 
             return Results.Ok(new
             {
@@ -751,6 +750,7 @@ public static class MediaEndpoints
                 startSeconds,
                 resumeSeconds = view.ResumePoint(item),
                 mode = "hls",
+                streamStartSeconds = session.StartSeconds,
                 url = $"/api/media/hls/{session.Id}/master.m3u8",
                 mimeType = "application/vnd.apple.mpegurl",
                 video = plan.VideoMode,
@@ -762,6 +762,19 @@ public static class MediaEndpoints
                 backdropUrl = summary.BackdropUrl,
                 posterUrl = summary.PosterUrl
             });
+
+            // ?clock=film: the player seeks to startSeconds itself, so a remux can cover the whole
+            // film and the player's own clock (the transport bar's) is the film's. Only a copy -
+            // it gets through a film in seconds; a transcode runs at real time and starts where the
+            // viewer is. If the remux has not reached the start point in time, null: the caller
+            // falls back to a session that starts there.
+            async Task<MediaHlsSession?> StartFilmClockSessionAsync()
+            {
+                if (!string.Equals(clock, "film", StringComparison.OrdinalIgnoreCase) || plan.VideoMode != "copy") return null;
+                var whole = await hls.StartAsync(item, plan, 0, item.SubtitleTracks, ct, scanner.Files.FfmpegInput(item.Path));
+                if (startSeconds < 1) return whole;
+                return await MediaHlsManager.WaitForCoverageAsync(whole, startSeconds + 20, TimeSpan.FromSeconds(25), ct) ? whole : null;
+            }
         });
 
         enabled.MapGet("/stream/{id:guid}/{fileName}", async (Guid id, IMediaStore store, MediaFiles files, CancellationToken ct) =>
@@ -828,10 +841,11 @@ public static class MediaEndpoints
             return Results.Text(text, "text/vtt", Encoding.UTF8);
         });
 
-        enabled.MapPost("/items/{id:guid}/progress", async (Guid id, MediaProgressInput input, HttpContext context, IMediaStore store, CancellationToken ct) =>
+        enabled.MapPost("/items/{id:guid}/progress", async (Guid id, MediaProgressInput input, HttpContext context, IMediaStore store, MediaHlsManager hls, CancellationToken ct) =>
         {
             var item = await store.GetItemAsync(id, ct);
             if (item is null || !item.IsPlayable) return Results.NotFound(new { error = "That title is not in the library any more." });
+            hls.TouchItem(id);
             var userKey = UserKey(context);
             var duration = input.DurationSeconds is > 0 ? input.DurationSeconds : item.DurationSeconds;
             var position = Math.Max(0, input.PositionSeconds);

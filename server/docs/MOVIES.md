@@ -236,7 +236,7 @@ NetworkComputer = { "id": "…", "name": "Den PC", "host": "192.168.1.20", "user
 
 ## Playback
 
-`GET /api/media/items/{id}/playback?start=0&video=h264,hevc&audio=aac,ac3,eac3,mp3&audioTrack=&subtitle=&segments=`
+`GET /api/media/items/{id}/playback?start=0&video=h264,hevc&audio=aac,ac3,eac3,mp3&audioTrack=&subtitle=&segments=&clock=`
 
 - `start` seconds to begin at. Omit (or `-1`) to resume from the saved progress; `0` starts over.
 - `video` and `audio` list the codecs the device decodes. Defaults are `h264` and `aac,mp3`.
@@ -248,6 +248,12 @@ NetworkComputer = { "id": "…", "name": "Den PC", "host": "192.168.1.20", "user
   alike, even with a `CODECS` attribute saying what it is - while the same audio in MPEG-TS
   plays, Dolby included.
   It only changes how an HLS session is packaged; direct play is unaffected.
+- `clock=film` says the player will seek to `startSeconds` itself (the Apple TV and iPhone apps
+  send it). A remux (`video: copy`) session then covers the whole film from 0:00, so the
+  player's own clock and transport bar show the film's time; the server answers once the remux
+  has reached the start point (a copy gets through a film in seconds). A transcode still starts
+  at `startSeconds`, and so does a remux that has not got there within 25 seconds.
+  `streamStartSeconds` in the answer says which you got.
 
 Response:
 
@@ -255,7 +261,7 @@ Response:
 {
   "itemId": "…", "title": "Black Mirror", "subtitle": "S1 · E1 · The National Anthem",
   "durationSeconds": 2646, "startSeconds": 1200, "resumeSeconds": 1200,
-  "mode": "direct|hls",
+  "mode": "direct|hls", "streamStartSeconds": 1200,
   "url": "/api/media/stream/{id}/video.mp4",
   "mimeType": "video/mp4",
   "video": "copy|h264", "audio": "copy|aac",
@@ -268,15 +274,21 @@ Response:
 - `mode: direct`: `url` is the file itself with HTTP range support. Seek anywhere, then seek the
   player to `startSeconds` yourself. Use `subtitles[].url` as WebVTT `<track>`s (web) or ignore.
 - `mode: hls`: `url` is `/api/media/hls/{session}/master.m3u8`, `mimeType`
-  `application/vnd.apple.mpegurl`. **The playlist's clock starts at `startSeconds`**: the player
-  sees time 0 where the movie is at `startSeconds`, so add `startSeconds` to the player position
-  before reporting progress, and display `startSeconds + position` as the current time. The
+  `application/vnd.apple.mpegurl`. **The playlist's clock starts at `streamStartSeconds`**, which
+  is `startSeconds` unless `clock=film` got a whole-film remux (then 0, and seek the player to
+  `startSeconds - streamStartSeconds`): the player sees time 0 where the movie is at
+  `streamStartSeconds`, so add it to the player position before reporting progress, and display
+  `streamStartSeconds + position` as the current time. The
   playlist is an EVENT playlist that grows while ffmpeg works through the file and ends with
   `EXT-X-ENDLIST`; a remux finishes in a minute or two, a transcode runs at roughly real time. The
   player can only seek within what exists; to jump earlier than `startSeconds` or far ahead of what
   has been produced, request a new playback with a new `start`. The master playlist carries the
   text subtitles as HLS subtitle renditions, so AVPlayer, Media3 and hls.js show them in their own
-  subtitle menus. Sessions die three minutes after the last segment request.
+  subtitle menus. A session still running ffmpeg dies three minutes after the last request; a
+  finished one is kept half an hour. Progress reports for the item count as requests: AVPlayer
+  with a low-bitrate film buffered can go five minutes without asking for a segment, which used
+  to kill the session under a viewer mid-film. A player that gets a 404 for a segment should ask
+  for playback again at its current position (the Apple apps do).
 - In HLS the audio is copied only when it is AAC, AC-3 or E-AC-3. Anything else - MP3 included,
   even when the device listed `mp3` (AVPlayer plays MP3 in a file but answers "Cannot Open" to it
   inside fMP4 segments; an XviD/MP3 `.avi` is the usual case) - is converted to AAC, and `audio`

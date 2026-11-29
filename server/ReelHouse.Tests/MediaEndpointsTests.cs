@@ -190,6 +190,15 @@ public sealed class MediaEndpointsTests : IDisposable
             Assert.Equal("video/mp2t", segment.Content.Headers.ContentType?.MediaType);
         }
 
+        // A resume: older clients get a session that starts at the resume point; with clock=film
+        // the remux covers the whole film and the player seeks there itself.
+        var resumed = await GetJsonAsync(client, $"/api/media/items/{pilotId}/playback?video=h264&audio=aac&start=3");
+        Assert.Equal(3, resumed.GetProperty("streamStartSeconds").GetDouble());
+        var film = await GetJsonAsync(client, $"/api/media/items/{pilotId}/playback?video=h264&audio=aac&start=3&clock=film");
+        Assert.Equal(3, film.GetProperty("startSeconds").GetDouble());
+        Assert.Equal(0, film.GetProperty("streamStartSeconds").GetDouble());
+        Assert.NotEqual(resumed.GetProperty("url").GetString(), film.GetProperty("url").GetString());
+
         // The sidecar .srt comes out as WebVTT.
         var subtitle = hls.GetProperty("subtitles")[0];
         Assert.Equal("English", subtitle.GetProperty("label").GetString()!.Split(' ')[0]);

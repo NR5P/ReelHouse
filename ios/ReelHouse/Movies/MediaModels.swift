@@ -488,6 +488,9 @@ struct MediaPlayback: Decodable {
     var startSeconds: Double?
     var resumeSeconds: Double?
     var mode: String
+    // Where an HLS session's own time 0 is in the film: startSeconds, or 0 for a whole-film remux.
+    // Older servers leave it out, and their sessions always start at startSeconds.
+    var streamStartSeconds: Double?
     var url: String
     var mimeType: String?
     var video: String?
@@ -498,11 +501,11 @@ struct MediaPlayback: Decodable {
     var backdropUrl: String?
     var posterUrl: String?
 
-    // HLS sessions start their clock at startSeconds: the player's time 0 is the movie at
-    // startSeconds, so every position the player reports gets this added before it is shown or
-    // sent back. Direct play is the whole file and the player is simply seeked there instead.
+    // HLS sessions start their clock at streamStartSeconds: the player's time 0 is the movie
+    // there, so every position the player reports gets this added before it is shown or sent
+    // back. Direct play is the whole file and the player is simply seeked there instead.
     var isHLS: Bool { mode == "hls" }
-    var clockOffset: Double { isHLS ? (startSeconds ?? 0) : 0 }
+    var clockOffset: Double { isHLS ? (streamStartSeconds ?? startSeconds ?? 0) : 0 }
 }
 
 // POST /api/media/items/{id}/progress
